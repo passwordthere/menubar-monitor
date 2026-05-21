@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """macOS menu bar monitor.
 
-Three display modes (cycle from the menu or with the global hotkey Cmd+.):
+Display modes (cycle from the menu or with the global hotkey Cmd+.):
   - net : "{us-flag} {proxy-cumulative-bytes}"   e.g.  "🇺🇸 12MB"
           (running total of bytes received via proxy since this app started)
   - mem : "M used/total"
   - disk: "D used/total"
+  - todos loaded from a Markdown file configured in menubar-monitor.json
 
 Config lives at  ~/.config/menubar-monitor.json  (auto-created on first run).
 """
@@ -16,7 +17,9 @@ import os
 import socket
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import psutil
 import requests
@@ -24,6 +27,8 @@ import rumps
 
 from AppKit import NSEvent, NSImage
 from PyObjCTools.AppHelper import callAfter
+
+from todo_items import MarkdownTodoSource, TodoItem
 
 # NSCellImagePosition constants. Hard-coded because pyobjc's exposure of these
 # enum names varies by version; the numeric values are stable Cocoa constants.
@@ -63,10 +68,24 @@ DEFAULT_CONFIG = {
     "logo_height": 14,
     # Global hotkey to cycle modes. Set to "" to disable.
     "cycle_hotkey": "cmd+.",
+    # Optional Markdown file. Every unchecked task like "- [ ] task" becomes a
+    # selectable menu/status-bar option and participates in hotkey cycling.
+    "todo_md_path": "",
+    # Logo shown next to the selected todo item.
+    "todo_svg": str(PROJECT_DIR / "todo.svg"),
+    # Keep the menu bar compact when a todo is selected.
+    "todo_title_max_chars": 28,
 }
 
-MODES = ["net", "mem", "disk"]
 MODE_LABELS = {"net": "网络 (Net)", "mem": "内存 (Mem)", "disk": "硬盘 (Disk)"}
+
+
+@dataclass(frozen=True)
+class DisplayOption:
+    key: str
+    label: str
+    kind: str
+    todo: Optional[TodoItem] = None
 
 
 def load_config():
@@ -75,7 +94,14 @@ def load_config():
         try:
             with open(CONFIG_PATH) as f:
                 user = json.load(f)
-            return {**DEFAULT_CONFIG, **user}
+            merged = {**DEFAULT_CONFIG, **user}
+            if any(key not in user for key in DEFAULT_CONFIG):
+                try:
+                    with open(CONFIG_PATH, "w") as f:
+                        json.dump(merged, f, indent=2, ensure_ascii=False)
+                except Exception:
+                    pass
+            return merged
         except Exception:
             return DEFAULT_CONFIG.copy()
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -101,6 +127,14 @@ def fmt_pair(used, total):
     if total >= tb:
         return f"{used / tb:.2f}/{total / tb:.2f}TB"
     return f"{used / gb:.1f}/{total / gb:.1f}GB"
+
+
+def ellipsize(text, max_chars):
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    if max_chars <= 1:
+        return text[:max_chars]
+    return text[: max_chars - 1] + "…"
 
 
 def _parse_hotkey(spec):
@@ -272,9 +306,14 @@ class MonitorApp(rumps.App):
         # title="" so rumps doesn't draw anything before our first _tick fills it in.
         super().__init__("MM", title="", quit_button=None)
         self.cfg = cfg
+        self.todo_source = MarkdownTodoSource(cfg.get("todo_md_path"))
+        self.mode_options = []
+        self.menu_mode_items = {}
+        self.todo_menu_status = None
         self.mode_idx = 0
 
         self._us_img = load_flag_image(cfg.get("us_svg"), height=cfg.get("logo_height", 14))
+        self._todo_img = load_flag_image(cfg.get("todo_svg"), height=cfg.get("logo_height", 14))
 
         self.poller = ClashPoller(cfg)
         self.poller.start()
@@ -286,20 +325,92 @@ class MonitorApp(rumps.App):
         callAfter(self._install_hotkey, cfg.get("cycle_hotkey", ""))
 
         self.cycle_item = rumps.MenuItem("", callback=self._on_cycle)
-        self.net_item = rumps.MenuItem(MODE_LABELS["net"], callback=lambda _: self._set_mode("net"))
-        self.mem_item = rumps.MenuItem(MODE_LABELS["mem"], callback=lambda _: self._set_mode("mem"))
-        self.disk_item = rumps.MenuItem(MODE_LABELS["disk"], callback=lambda _: self._set_mode("disk"))
         self.info_item = rumps.MenuItem("", callback=None)
         self.open_cfg_item = rumps.MenuItem("打开配置文件…", callback=self._open_config)
         self.reload_item = rumps.MenuItem("重新加载配置", callback=self._reload_config)
         self.quit_item = rumps.MenuItem("退出", callback=self._quit)
 
+        self._refresh_mode_options(force_todos=True)
+        self._rebuild_menu()
+        self._refresh_menu_state()
+
+        self._timer = rumps.Timer(self._tick, self.cfg["poll_interval"])
+        self._timer.start()
+
+    @property
+    def mode(self):
+        if not self.mode_options:
+            self._refresh_mode_options(force_todos=True)
+        return self.mode_options[self.mode_idx]
+
+    def _set_mode(self, key):
+        keys = [option.key for option in self.mode_options]
+        if key not in keys:
+            return
+        self.mode_idx = keys.index(key)
+        self._refresh_menu_state()
+        self._tick()
+
+    def _on_cycle(self, _=None):
+        self._refresh_mode_options()
+        self.mode_idx = (self.mode_idx + 1) % len(self.mode_options)
+        self._refresh_menu_state()
+        self._tick()
+
+    def _refresh_mode_options(self, force_todos=False):
+        current_key = self.mode_options[self.mode_idx].key if self.mode_options else None
+        todo_items = self.todo_source.items(force=force_todos)
+        options = [
+            DisplayOption("net", MODE_LABELS["net"], "net"),
+            DisplayOption("mem", MODE_LABELS["mem"], "mem"),
+            DisplayOption("disk", MODE_LABELS["disk"], "disk"),
+        ]
+        options.extend(
+            DisplayOption(todo.key, f"待办 {todo.index + 1}: {todo.text}", "todo", todo)
+            for todo in todo_items
+        )
+
+        old_keys = [option.key for option in self.mode_options]
+        new_keys = [option.key for option in options]
+        todo_status = None
+        if self.cfg.get("todo_md_path") and not todo_items:
+            todo_status = f"err:{self.todo_source.err}" if self.todo_source.err else "empty"
+        status_changed = todo_status != self.todo_menu_status
+        self.todo_menu_status = todo_status
+        changed = old_keys != new_keys or status_changed
+        self.mode_options = options
+
+        if current_key in new_keys:
+            self.mode_idx = new_keys.index(current_key)
+        else:
+            self.mode_idx = min(self.mode_idx, len(self.mode_options) - 1)
+
+        if changed and self.menu_mode_items:
+            self._rebuild_menu()
+        return changed
+
+    def _rebuild_menu(self):
+        self.menu_mode_items = {}
+        mode_menu = []
+        for option in self.mode_options:
+            item = rumps.MenuItem(
+                option.label,
+                callback=lambda _, key=option.key: self._set_mode(key),
+            )
+            self.menu_mode_items[option.key] = item
+            mode_menu.append(item)
+
+        todo_path = self.cfg.get("todo_md_path")
+        if todo_path and not any(option.kind == "todo" for option in self.mode_options):
+            err = self.todo_source.err
+            title = f"待办读取失败: {err[:50]}" if err else "没有未完成待办"
+            mode_menu.append(rumps.MenuItem(title, callback=None))
+
+        self.menu.clear()
         self.menu = [
             self.cycle_item,
             None,
-            self.net_item,
-            self.mem_item,
-            self.disk_item,
+            *mode_menu,
             None,
             self.info_item,
             None,
@@ -309,30 +420,14 @@ class MonitorApp(rumps.App):
         ]
         self._refresh_menu_state()
 
-        self._timer = rumps.Timer(self._tick, self.cfg["poll_interval"])
-        self._timer.start()
-
-    @property
-    def mode(self):
-        return MODES[self.mode_idx]
-
-    def _set_mode(self, mode):
-        self.mode_idx = MODES.index(mode)
-        self._refresh_menu_state()
-        self._tick()
-
-    def _on_cycle(self, _=None):
-        self.mode_idx = (self.mode_idx + 1) % len(MODES)
-        self._refresh_menu_state()
-        self._tick()
-
     def _refresh_menu_state(self):
-        for mode, item in (("net", self.net_item), ("mem", self.mem_item), ("disk", self.disk_item)):
-            item.state = 1 if self.mode == mode else 0
-        nxt = MODES[(self.mode_idx + 1) % len(MODES)]
+        current = self.mode
+        for key, item in self.menu_mode_items.items():
+            item.state = 1 if current.key == key else 0
+        nxt = self.mode_options[(self.mode_idx + 1) % len(self.mode_options)]
         hk = self.cfg.get("cycle_hotkey") or ""
         suffix = f"   [{hk}]" if hk else ""
-        self.cycle_item.title = f"⟳ 切换到 {MODE_LABELS[nxt]}{suffix}"
+        self.cycle_item.title = f"⟳ 切换到 {nxt.label}{suffix}"
 
     def _open_config(self, _):
         os.system(f"open {str(CONFIG_PATH)!r}")
@@ -342,6 +437,7 @@ class MonitorApp(rumps.App):
         self.poller.stop()
         self.poller = ClashPoller(self.cfg)
         self.poller.start()
+        self.todo_source = MarkdownTodoSource(self.cfg.get("todo_md_path"))
         # Rebind hotkey in case the spec changed.
         if getattr(self, "_hotkey_monitor", None) is not None:
             try:
@@ -351,6 +447,9 @@ class MonitorApp(rumps.App):
             self._hotkey_monitor = None
         self._install_hotkey(self.cfg.get("cycle_hotkey", ""))
         self._us_img = load_flag_image(self.cfg.get("us_svg"), height=self.cfg.get("logo_height", 14))
+        self._todo_img = load_flag_image(self.cfg.get("todo_svg"), height=self.cfg.get("logo_height", 14))
+        self._refresh_mode_options(force_todos=True)
+        self._rebuild_menu()
         self._refresh_menu_state()
         try:
             rumps.notification("Menubar Monitor", "配置已重新加载", "")
@@ -395,19 +494,22 @@ class MonitorApp(rumps.App):
             si.setTitle_(" ")
 
     def _tick(self, _=None):
+        self._refresh_mode_options()
         m = self.mode
-        if m == "net":
+        if m.kind == "net":
             title, img, pos, info = self._compute_net_display()
             self._apply_display(title, img, pos)
             self.info_item.title = info
-        elif m == "mem":
+        elif m.kind == "mem":
             vm = psutil.virtual_memory()
             self._apply_display(f"M {fmt_pair(vm.used, vm.total)}", None, NS_NO_IMAGE)
             self.info_item.title = f"内存 {vm.percent:.0f}% used"
-        else:
+        elif m.kind == "disk":
             du = self._disk_usage()
             self._apply_display(f"D {fmt_pair(du.used, du.total)}", None, NS_NO_IMAGE)
             self.info_item.title = f"硬盘 {du.percent:.0f}% used"
+        else:
+            self._apply_todo_display(m.todo)
 
     def _compute_net_display(self):
         """Return (title, ns_image, image_position, info_line) for Net mode."""
@@ -420,6 +522,15 @@ class MonitorApp(rumps.App):
             f"DIRECT 累计: {fmt_size(st['direct_total_bytes'])}"
         )
         return (title, self._us_img, NS_IMAGE_LEFT, info)
+
+    def _apply_todo_display(self, todo):
+        try:
+            title_max = int(self.cfg.get("todo_title_max_chars") or 28)
+        except (TypeError, ValueError):
+            title_max = 28
+        title = ellipsize(todo.text, title_max)
+        self._apply_display(title, self._todo_img, NS_IMAGE_LEFT)
+        self.info_item.title = f"待办: {todo.text}"
 
     def _install_hotkey(self, spec):
         """Wire up a global NSEvent monitor for the cycle-mode hotkey (e.g. 'cmd+.').
